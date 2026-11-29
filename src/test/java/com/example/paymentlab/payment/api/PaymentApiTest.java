@@ -9,13 +9,17 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.io.IOException;
 import java.time.Duration;
 
+import com.example.paymentlab.PostgresTestContainerConfig;
 import com.example.paymentlab.fakepg.FakePgServer;
+import com.example.paymentlab.payment.repository.PaymentRepository;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.context.annotation.Import;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -26,6 +30,7 @@ import org.springframework.web.client.RestClient;
 
 @SpringBootTest
 @AutoConfigureMockMvc
+@Import(PostgresTestContainerConfig.class)
 class PaymentApiTest {
 
 	private static FakePgServer fakePgServer;
@@ -52,6 +57,14 @@ class PaymentApiTest {
 
 	@Autowired
 	MockMvc mockMvc;
+
+	@Autowired
+	PaymentRepository paymentRepository;
+
+	@BeforeEach
+	void cleanUp() {
+		paymentRepository.deleteAllInBatch();
+	}
 
 	@Test
 	void approvesPayment() throws Exception {

@@ -2,6 +2,9 @@ package com.example.paymentlab.payment.gateway;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -12,14 +15,20 @@ import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.Optional;
 
 import com.example.paymentlab.payment.api.PaymentRequest;
 import com.example.paymentlab.payment.application.PaymentService;
+import com.example.paymentlab.payment.domain.Payment;
 import com.example.paymentlab.payment.domain.PaymentStatus;
+import com.example.paymentlab.payment.repository.PaymentRepository;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.client.RestClient;
 
 @ExtendWith(OutputCaptureExtension.class)
@@ -130,7 +139,13 @@ class PaymentGatewayFailureClassificationTest {
 					null
 			);
 		};
-		PaymentService service = new PaymentService(timeoutGateway);
+		PaymentRepository paymentRepository = mock(PaymentRepository.class);
+		Payment pending = Payment.pending("delay-log-001", 15000, Instant.now());
+		when(paymentRepository.saveAndFlush(any(Payment.class))).thenReturn(pending);
+		when(paymentRepository.findById(any())).thenReturn(Optional.of(pending));
+		TransactionTemplate transactionTemplate = new TransactionTemplate(mock(PlatformTransactionManager.class));
+
+		PaymentService service = new PaymentService(timeoutGateway, paymentRepository, transactionTemplate);
 
 		assertThatThrownBy(() -> service.pay(new PaymentRequest("delay-log-001", 15000)))
 				.isInstanceOf(PaymentGatewayException.class);

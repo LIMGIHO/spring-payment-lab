@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -29,6 +30,7 @@ public class FakePgServer implements AutoCloseable {
 
 	private final ObjectMapper objectMapper = new ObjectMapper();
 	private final Map<String, FakePgApproval> approvals = new ConcurrentHashMap<>();
+	private final ConcurrentHashMap<String, AtomicInteger> approvalCallCounts = new ConcurrentHashMap<>();
 	private final Duration delayedApprovalWait;
 	private final HttpServer server;
 	private final ExecutorService executor;
@@ -57,6 +59,11 @@ public class FakePgServer implements AutoCloseable {
 
 	public FakePgApproval findApproval(String orderId) {
 		return approvals.get(orderId);
+	}
+
+	public int getApprovalCallCount(String orderId) {
+		AtomicInteger count = approvalCallCounts.get(orderId);
+		return count == null ? 0 : count.get();
 	}
 
 	private void handleApprovals(HttpExchange exchange) throws IOException {
@@ -100,6 +107,7 @@ public class FakePgServer implements AutoCloseable {
 		}
 
 		String orderId = request.orderId();
+		approvalCallCounts.computeIfAbsent(orderId, k -> new AtomicInteger()).incrementAndGet();
 		if (orderId.startsWith("decline-")) {
 			FakePgApproval declined = new FakePgApproval(orderId, request.amount(), "DECLINED", "LIMIT_EXCEEDED");
 			approvals.put(orderId, declined);

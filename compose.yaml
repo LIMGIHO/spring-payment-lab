@@ -1,0 +1,9 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: paymentlab
+      POSTGRES_USER: paymentlab
+      POSTGRES_PASSWORD: paymentlab
+    ports:
+      - "5432:5432"
