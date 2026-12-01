@@ -25,6 +25,9 @@ public class Payment {
 	@Column(name = "amount", nullable = false)
 	private long amount;
 
+	@Column(name = "idempotency_key", nullable = false, length = 64, unique = true)
+	private String idempotencyKey;
+
 	@Enumerated(EnumType.STRING)
 	@Column(name = "status", nullable = false, length = 32)
 	private PaymentStatus status;
@@ -38,20 +41,21 @@ public class Payment {
 	protected Payment() {
 	}
 
-	private Payment(String orderId, long amount, PaymentStatus status, Instant createdAt, Instant updatedAt) {
+	private Payment(String orderId, long amount, String idempotencyKey, PaymentStatus status, Instant createdAt, Instant updatedAt) {
 		this.orderId = orderId;
 		this.amount = amount;
+		this.idempotencyKey = idempotencyKey;
 		this.status = status;
 		this.createdAt = createdAt;
 		this.updatedAt = updatedAt;
 	}
 
-	public static Payment pending(String orderId, long amount, Instant now) {
-		return new Payment(orderId, amount, PaymentStatus.PENDING, now, now);
+	public static Payment pending(String orderId, long amount, String key, Instant now) {
+		return new Payment(orderId, amount, key, PaymentStatus.PENDING, now, now);
 	}
 
 	public void markResult(PaymentStatus nextStatus, Instant now) {
-		if (this.status != PaymentStatus.PENDING) {
+		if (isTerminal()) {
 			throw new IllegalStateException("Cannot transition payment from " + this.status + " to " + nextStatus);
 		}
 		if (nextStatus == null || nextStatus == PaymentStatus.PENDING) {
@@ -59,6 +63,14 @@ public class Payment {
 		}
 		this.status = nextStatus;
 		this.updatedAt = now;
+	}
+
+	public boolean isTerminal() {
+		return status == PaymentStatus.APPROVED || status == PaymentStatus.DECLINED || status == PaymentStatus.FAILED;
+	}
+
+	public String getIdempotencyKey() {
+		return idempotencyKey;
 	}
 
 	public Long getId() {

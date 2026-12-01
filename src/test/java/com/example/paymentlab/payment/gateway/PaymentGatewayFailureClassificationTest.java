@@ -2,36 +2,33 @@ package com.example.paymentlab.payment.gateway;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
 
+import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withException;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
+
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.time.Instant;
-import java.util.Optional;
 
+import com.example.paymentlab.fakepg.FakePgServer;
 import com.example.paymentlab.payment.api.PaymentRequest;
-import com.example.paymentlab.payment.application.PaymentService;
-import com.example.paymentlab.payment.domain.Payment;
 import com.example.paymentlab.payment.domain.PaymentStatus;
-import com.example.paymentlab.payment.repository.PaymentRepository;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.springframework.boot.test.system.CapturedOutput;
-import org.springframework.boot.test.system.OutputCaptureExtension;
-import org.springframework.transaction.PlatformTransactionManager;
-import org.springframework.transaction.support.TransactionTemplate;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestClient;
 
-@ExtendWith(OutputCaptureExtension.class)
 class PaymentGatewayFailureClassificationTest {
 
 	@Test
@@ -42,8 +39,9 @@ class PaymentGatewayFailureClassificationTest {
 		}
 
 		HttpPaymentGateway gateway = createGateway("http://127.0.0.1:" + closedPort, Duration.ofMillis(300));
+		assertCode(() -> gateway.lookup("conn-fail-001"), PaymentGatewayErrorCode.PG_CONNECTION_FAILED);
 
-		assertThatThrownBy(() -> gateway.approve(new PaymentRequest("conn-fail-001", 15000)))
+		assertThatThrownBy(() -> gateway.approve(new PaymentRequest("conn-fail-001", 15000), "test-key"))
 				.isInstanceOf(PaymentGatewayException.class)
 				.satisfies(ex -> {
 					PaymentGatewayException pgEx = (PaymentGatewayException) ex;
@@ -70,7 +68,7 @@ class PaymentGatewayFailureClassificationTest {
 
 			HttpPaymentGateway gateway = createGateway("http://127.0.0.1:" + port, Duration.ofMillis(500));
 
-			assertThatThrownBy(() -> gateway.approve(new PaymentRequest("drop-001", 15000)))
+			assertThatThrownBy(() -> gateway.approve(new PaymentRequest("drop-001", 15000), "test-key"))
 					.isInstanceOf(PaymentGatewayException.class)
 					.satisfies(ex -> {
 						PaymentGatewayException pgEx = (PaymentGatewayException) ex;
@@ -113,7 +111,7 @@ class PaymentGatewayFailureClassificationTest {
 
 			// JDK 17 HttpResponseInputStream은 본문 읽기 중 타임아웃 취소 시 HttpTimeoutException 대신
 			// IOException("closed")를 던져 502(PG_COMMUNICATION_ERROR)가 될 수 있으나, 반드시 UNKNOWN이어야 한다.
-			assertThatThrownBy(() -> gateway.approve(new PaymentRequest("body-delay-001", 15000)))
+			assertThatThrownBy(() -> gateway.approve(new PaymentRequest("body-delay-001", 15000), "test-key"))
 					.isInstanceOf(PaymentGatewayException.class)
 					.satisfies(ex -> {
 						PaymentGatewayException pgEx = (PaymentGatewayException) ex;
@@ -130,29 +128,50 @@ class PaymentGatewayFailureClassificationTest {
 	}
 
 	@Test
-	void logsElapsedMsAndCauseEvenWhenGatewayThrowsTimeout(CapturedOutput output) {
-		PaymentGateway timeoutGateway = request -> {
-			throw new PaymentGatewayException(
-					request.orderId(),
-					PaymentGatewayErrorCode.PG_READ_TIMEOUT,
-					"timeout",
-					null
-			);
-		};
-		PaymentRepository paymentRepository = mock(PaymentRepository.class);
-		Payment pending = Payment.pending("delay-log-001", 15000, Instant.now());
-		when(paymentRepository.saveAndFlush(any(Payment.class))).thenReturn(pending);
-		when(paymentRepository.findById(any())).thenReturn(Optional.of(pending));
-		TransactionTemplate transactionTemplate = new TransactionTemplate(mock(PlatformTransactionManager.class));
+	void lookupReturnsStoredStatusAndEmptyOnlyFor404() throws Exception {
+		try (FakePgServer pg = new FakePgServer(0, Duration.ZERO)) {
+			pg.start();
+			HttpPaymentGateway gateway = createGateway(pg.getBaseUrl(), Duration.ofSeconds(2));
+			assertThat(gateway.lookup("missing")).isEmpty();
+			assertThat(gateway.approve(new PaymentRequest("order+plus", 15000), "plus-key"))
+					.isEqualTo(PaymentStatus.APPROVED);
+			assertThat(gateway.lookup("order+plus")).contains(PaymentStatus.APPROVED);
+			assertCode(() -> gateway.approve(new PaymentRequest("decline-test", 15000), "decline-key"),
+					PaymentGatewayErrorCode.PG_DECLINED);
+			assertThat(gateway.lookup("decline-test")).contains(PaymentStatus.DECLINED);
+			assertCode(() -> gateway.approve(new PaymentRequest("error-test", 15000), "error-key"),
+					PaymentGatewayErrorCode.PG_COMMUNICATION_ERROR);
+			assertThat(gateway.approve(new PaymentRequest("after-error", 15000), "error-key"))
+					.isEqualTo(PaymentStatus.APPROVED);
+		}
+	}
 
-		PaymentService service = new PaymentService(timeoutGateway, paymentRepository, transactionTemplate);
+	@ParameterizedTest
+	@ValueSource(ints = {409, 422, 500})
+	void lookupMapsHttpErrorsToUnknown(int code) {
+		RestClient.Builder builder = RestClient.builder();
+		MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+		server.expect(requestTo("/pg/approvals/test")).andRespond(withStatus(HttpStatusCode.valueOf(code)));
+		assertCode(() -> new HttpPaymentGateway(builder.build()).lookup("test"),
+				PaymentGatewayErrorCode.PG_COMMUNICATION_ERROR);
+		server.verify();
+	}
 
-		assertThatThrownBy(() -> service.pay(new PaymentRequest("delay-log-001", 15000)))
-				.isInstanceOf(PaymentGatewayException.class);
+	@Test
+	void lookupMapsTimeoutAndEofWithoutClaimingNotFound() {
+		RestClient.Builder builder = RestClient.builder();
+		MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
+		server.expect(requestTo("/pg/approvals/timeout")).andRespond(withException(new SocketTimeoutException()));
+		server.expect(requestTo("/pg/approvals/eof")).andRespond(withException(new EOFException()));
+		HttpPaymentGateway gateway = new HttpPaymentGateway(builder.build());
+		assertCode(() -> gateway.lookup("timeout"), PaymentGatewayErrorCode.PG_READ_TIMEOUT);
+		assertCode(() -> gateway.lookup("eof"), PaymentGatewayErrorCode.PG_COMMUNICATION_ERROR);
+		server.verify();
+	}
 
-		assertThat(output.getOut())
-				.contains("PG call start orderId=delay-log-001 amount=15000")
-				.contains("PG call end orderId=delay-log-001 outcome=UNKNOWN(PG_READ_TIMEOUT) cause=PaymentGatewayException elapsedMs=");
+	private static void assertCode(Runnable call, PaymentGatewayErrorCode code) {
+		assertThatThrownBy(call::run).isInstanceOfSatisfying(PaymentGatewayException.class,
+				ex -> assertThat(ex.getErrorCode()).isEqualTo(code));
 	}
 
 	private static HttpPaymentGateway createGateway(String baseUrl, Duration timeout) {

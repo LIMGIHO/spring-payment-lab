@@ -1,5 +1,6 @@
 package com.example.paymentlab.payment.api;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -8,23 +9,27 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.time.Duration;
 
+import com.example.paymentlab.ClockTestConfig;
+import com.example.paymentlab.ClockTestConfig.MutableClock;
 import com.example.paymentlab.PostgresTestContainerConfig;
-import com.example.paymentlab.payment.repository.PaymentRepository;
-import org.junit.jupiter.api.BeforeEach;
+import com.example.paymentlab.payment.application.PaymentRelay;
+
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 
-@SpringBootTest
+@SpringBootTest(properties = "payment.relay.enabled=false")
 @AutoConfigureMockMvc
-@Import(PostgresTestContainerConfig.class)
+@Import({PostgresTestContainerConfig.class, ClockTestConfig.class})
 class PaymentApiConnectionFailureTest {
 
 	private static int closedPort() {
@@ -46,23 +51,32 @@ class PaymentApiConnectionFailureTest {
 	@Autowired
 	MockMvc mockMvc;
 
-	@Autowired
-	PaymentRepository paymentRepository;
-
-	@BeforeEach
-	void cleanUp() {
-		paymentRepository.deleteAllInBatch();
-	}
+	@Autowired PaymentRelay relay;
+	@Autowired MutableClock clock;
+	@Autowired JdbcClient jdbc;
 
 	@Test
-	void returns503FailedWhenGatewayPortIsClosed() throws Exception {
+	void retriesClosedPortAndFailsOnlyAtLimit() throws Exception {
 		mockMvc.perform(post("/payments")
 						.contentType(MediaType.APPLICATION_JSON)
 						.content("{\"orderId\":\"conn-001\",\"amount\":15000}"))
-				.andExpect(status().isServiceUnavailable())
-				.andExpect(jsonPath("$.orderId").value("conn-001"))
-				.andExpect(jsonPath("$.status").value("FAILED"))
-				.andExpect(jsonPath("$.code").value("PG_CONNECTION_FAILED"));
+				.andExpect(status().isAccepted())
+				.andExpect(jsonPath("$.status").value("PENDING"));
+
+		for (int attempt = 1; attempt <= 5; attempt++) {
+			assertThat(relay.runOnce()).isTrue();
+			assertThat(relay.runOnce()).isFalse();
+			if (attempt < 5) {
+				mockMvc.perform(get("/payments/{orderId}", "conn-001"))
+						.andExpect(jsonPath("$.status").value("PENDING"));
+				clock.advance(Duration.ofSeconds(1));
+			}
+		}
+		assertThat(jdbc.sql("SELECT status FROM outbox WHERE order_id = 'conn-001'")
+				.query(String.class).single()).isEqualTo("FAILED");
+		assertThat(jdbc.sql("SELECT error_code FROM pg_history WHERE order_id = 'conn-001'")
+				.query(String.class).list()).containsExactlyElementsOf(
+						java.util.Collections.nCopies(5, "PG_CONNECTION_FAILED"));
 
 		mockMvc.perform(get("/payments/{orderId}", "conn-001"))
 				.andExpect(status().isOk())

@@ -1,166 +1,119 @@
 package com.example.paymentlab.payment.api;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
-import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.io.IOException;
 import java.time.Duration;
 
+import com.example.paymentlab.ClockTestConfig;
+import com.example.paymentlab.ClockTestConfig.MutableClock;
 import com.example.paymentlab.PostgresTestContainerConfig;
 import com.example.paymentlab.fakepg.FakePgServer;
-import com.example.paymentlab.payment.repository.PaymentRepository;
+import com.example.paymentlab.payment.application.PaymentRelay;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
-import org.springframework.http.ResponseEntity;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.web.client.RestClient;
+import org.springframework.test.web.servlet.ResultActions;
 
-@SpringBootTest
+@SpringBootTest(properties = "payment.relay.enabled=false")
 @AutoConfigureMockMvc
-@Import(PostgresTestContainerConfig.class)
+@Import({PostgresTestContainerConfig.class, ClockTestConfig.class})
 class PaymentApiTest {
 
 	private static FakePgServer fakePgServer;
 
 	@BeforeAll
 	static void startFakePg() throws IOException {
-		fakePgServer = new FakePgServer(0, Duration.ofMillis(1200));
+		fakePgServer = new FakePgServer(0, Duration.ofMillis(1600));
 		fakePgServer.start();
 	}
 
 	@AfterAll
 	static void stopFakePg() {
-		if (fakePgServer != null) {
-			fakePgServer.close();
-		}
+		fakePgServer.close();
 	}
 
 	@DynamicPropertySource
 	static void configureGateway(DynamicPropertyRegistry registry) {
 		registry.add("payment.gateway.base-url", () -> fakePgServer.getBaseUrl());
-		registry.add("payment.gateway.connect-timeout", () -> "300ms");
-		registry.add("payment.gateway.read-timeout", () -> "600ms");
+		registry.add("payment.gateway.read-timeout", () -> "800ms");
 	}
 
-	@Autowired
-	MockMvc mockMvc;
+	@Autowired MockMvc mvc;
+	@Autowired PaymentRelay relay;
+	@Autowired MutableClock clock;
 
-	@Autowired
-	PaymentRepository paymentRepository;
-
-	@BeforeEach
-	void cleanUp() {
-		paymentRepository.deleteAllInBatch();
+	@Test
+	void acceptsAndApprovesPayment() throws Exception {
+		accept("order-001");
+		assertThat(fakePgServer.getApprovalCallCount("order-001")).isZero();
+		assertThat(relay.runOnce()).isTrue();
+		assertStatus("order-001", "APPROVED");
 	}
 
 	@Test
-	void approvesPayment() throws Exception {
-		mockMvc.perform(post("/payments")
-						.contentType(MediaType.APPLICATION_JSON)
-						.content("{\"orderId\":\"order-001\",\"amount\":15000}"))
-				.andExpect(status().isOk())
-				.andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
-				.andExpect(jsonPath("$.orderId").value("order-001"))
-				.andExpect(jsonPath("$.status").value("APPROVED"));
-
-		assertThat(fakePgServer.findApproval("order-001")).isNotNull();
-		assertThat(fakePgServer.findApproval("order-001").status()).isEqualTo("APPROVED");
+	void acceptsAndDeclinesPayment() throws Exception {
+		accept("decline-001");
+		assertThat(relay.runOnce()).isTrue();
+		assertStatus("decline-001", "DECLINED");
 	}
 
 	@Test
-	void rejectsBlankOrderIdAndNonPositiveAmount() throws Exception {
-		mockMvc.perform(post("/payments")
-						.contentType(MediaType.APPLICATION_JSON)
-						.content("{\"orderId\":\" \",\"amount\":15000}"))
-				.andExpect(status().isBadRequest())
-				.andExpect(jsonPath("$.status").value("FAILED"))
+	void exposesUnknownAndThenRecoversWithLookup() throws Exception {
+		accept("delay-001");
+		assertThat(relay.runOnce()).isTrue();
+		assertStatus("delay-001", "UNKNOWN");
+
+		clock.advance(Duration.ofSeconds(1));
+		assertThat(relay.runOnce()).isTrue();
+		assertStatus("delay-001", "APPROVED");
+		assertThat(fakePgServer.getApprovalCallCount("delay-001")).isOne();
+		assertThat(fakePgServer.getLookupCallCount("delay-001")).isOne();
+	}
+
+	@Test
+	void rejectsInvalidInput() throws Exception {
+		submit(" ", 15000).andExpect(status().isBadRequest())
 				.andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
-
-		mockMvc.perform(post("/payments")
-						.contentType(MediaType.APPLICATION_JSON)
-						.content("{\"orderId\":\"order-bad\",\"amount\":0}"))
-				.andExpect(status().isBadRequest())
-				.andExpect(jsonPath("$.status").value("FAILED"))
+		submit("order-bad", 0).andExpect(status().isBadRequest())
 				.andExpect(jsonPath("$.code").value("INVALID_REQUEST"));
 	}
 
 	@Test
-	void returns422DeclinedWhenPgDeclines() throws Exception {
-		mockMvc.perform(post("/payments")
-						.contentType(MediaType.APPLICATION_JSON)
-						.content("{\"orderId\":\"decline-001\",\"amount\":15000}"))
-				.andExpect(status().is(422))
-				.andExpect(jsonPath("$.orderId").value("decline-001"))
-				.andExpect(jsonPath("$.status").value("DECLINED"))
-				.andExpect(jsonPath("$.code").value("PG_DECLINED"));
-
-		assertThat(fakePgServer.findApproval("decline-001")).isNotNull();
-		assertThat(fakePgServer.findApproval("decline-001").status()).isEqualTo("DECLINED");
+	void missingOrderReturns404() throws Exception {
+		mvc.perform(get("/payments/{orderId}", "missing")).andExpect(status().isNotFound())
+				.andExpect(jsonPath("$.code").value("PAYMENT_NOT_FOUND"));
 	}
 
-	@Test
-	void returns504UnknownOnReadTimeoutWhilePgAlreadyApproved() throws Exception {
-		mockMvc.perform(post("/payments")
-						.contentType(MediaType.APPLICATION_JSON)
-						.content("{\"orderId\":\"delay-001\",\"amount\":15000}"))
-				.andExpect(status().isGatewayTimeout())
-				.andExpect(jsonPath("$.orderId").value("delay-001"))
-				.andExpect(jsonPath("$.status").value("UNKNOWN"))
-				.andExpect(jsonPath("$.code").value("PG_READ_TIMEOUT"));
-
-		FakePgServer.FakePgApproval lookup = RestClient.create(fakePgServer.getBaseUrl())
-				.get()
-				.uri("/pg/approvals/{orderId}", "delay-001")
-				.retrieve()
-				.body(FakePgServer.FakePgApproval.class);
-
-		assertThat(lookup).isNotNull();
-		assertThat(lookup.orderId()).isEqualTo("delay-001");
-		assertThat(lookup.status()).isEqualTo("APPROVED");
+	private void accept(String orderId) throws Exception {
+		submit(orderId, 15000).andExpect(status().isAccepted())
+				.andExpect(header().string("Location", "/payments/" + orderId))
+				.andExpect(jsonPath("$.status").value("PENDING"));
 	}
 
-	@Test
-	void returns502UnknownWhenPgReturnsInternalServerError() throws Exception {
-		mockMvc.perform(post("/payments")
-						.contentType(MediaType.APPLICATION_JSON)
-						.content("{\"orderId\":\"error-001\",\"amount\":15000}"))
-				.andExpect(status().isBadGateway())
-				.andExpect(jsonPath("$.orderId").value("error-001"))
-				.andExpect(jsonPath("$.status").value("UNKNOWN"))
-				.andExpect(jsonPath("$.code").value("PG_COMMUNICATION_ERROR"));
+	private ResultActions submit(String orderId, long amount) throws Exception {
+		return mvc.perform(post("/payments").contentType(MediaType.APPLICATION_JSON)
+				.content("{\"orderId\":\"%s\",\"amount\":%d}".formatted(orderId, amount)));
 	}
 
-	@Test
-	void looksUpOrderIdContainingPlusSign() throws Exception {
-		mockMvc.perform(post("/payments")
-						.contentType(MediaType.APPLICATION_JSON)
-						.content("{\"orderId\":\"order+plus-001\",\"amount\":15000}"))
+	private void assertStatus(String orderId, String statusValue) throws Exception {
+		mvc.perform(get("/payments/{orderId}", orderId))
 				.andExpect(status().isOk())
-				.andExpect(jsonPath("$.orderId").value("order+plus-001"))
-				.andExpect(jsonPath("$.status").value("APPROVED"));
-
-		ResponseEntity<FakePgServer.FakePgApproval> response = RestClient.create(fakePgServer.getBaseUrl())
-				.get()
-				.uri("/pg/approvals/{orderId}", "order+plus-001")
-				.retrieve()
-				.toEntity(FakePgServer.FakePgApproval.class);
-
-		assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
-		assertThat(response.getBody()).isNotNull();
-		assertThat(response.getBody().orderId()).isEqualTo("order+plus-001");
-		assertThat(response.getBody().status()).isEqualTo("APPROVED");
+				.andExpect(jsonPath("$.orderId").value(orderId))
+				.andExpect(jsonPath("$.amount").value(15000))
+				.andExpect(jsonPath("$.status").value(statusValue));
 	}
 }

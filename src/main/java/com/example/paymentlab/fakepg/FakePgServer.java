@@ -9,6 +9,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import com.sun.net.httpserver.HttpExchange;
@@ -20,7 +21,7 @@ import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * 4편 실습용 경량 HTTP 가상 PG 서버.
+ * 실습용 경량 HTTP 가상 PG 서버.
  * 승인 기록은 프로세스 메모리에만 저장되므로 서버를 재시작하면 초기화된다.
  */
 public class FakePgServer implements AutoCloseable {
@@ -30,6 +31,9 @@ public class FakePgServer implements AutoCloseable {
 
 	private final ObjectMapper objectMapper = new ObjectMapper();
 	private final Map<String, FakePgApproval> approvals = new ConcurrentHashMap<>();
+	private final Map<String, FakePgApproval> approvalsByKey = new ConcurrentHashMap<>();
+	private final Map<String, AtomicInteger> executedApprovalCounts = new ConcurrentHashMap<>();
+	private final Map<String, AtomicInteger> lookupCallCounts = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<String, AtomicInteger> approvalCallCounts = new ConcurrentHashMap<>();
 	private final Duration delayedApprovalWait;
 	private final HttpServer server;
@@ -62,7 +66,19 @@ public class FakePgServer implements AutoCloseable {
 	}
 
 	public int getApprovalCallCount(String orderId) {
-		AtomicInteger count = approvalCallCounts.get(orderId);
+		return count(approvalCallCounts, orderId);
+	}
+
+	public int getExecutedApprovalCount(String orderId) {
+		return count(executedApprovalCounts, orderId);
+	}
+
+	public int getLookupCallCount(String orderId) {
+		return count(lookupCallCounts, orderId);
+	}
+
+	private static int count(Map<String, AtomicInteger> counters, String orderId) {
+		AtomicInteger count = counters.get(orderId);
 		return count == null ? 0 : count.get();
 	}
 
@@ -108,25 +124,38 @@ public class FakePgServer implements AutoCloseable {
 
 		String orderId = request.orderId();
 		approvalCallCounts.computeIfAbsent(orderId, k -> new AtomicInteger()).incrementAndGet();
-		if (orderId.startsWith("decline-")) {
-			FakePgApproval declined = new FakePgApproval(orderId, request.amount(), "DECLINED", "LIMIT_EXCEEDED");
-			approvals.put(orderId, declined);
-			log.info("FakePG declined orderId={} amount={} reason={}", orderId, request.amount(), declined.reason());
-			writeJson(exchange, 422, declined);
-			return;
-		}
+		String header = exchange.getRequestHeaders().getFirst("Idempotency-Key");
+		String key = header == null ? orderId : header;
+		AtomicBoolean newlyExecuted = new AtomicBoolean();
+		FakePgApproval approval = approvalsByKey.computeIfAbsent(key, ignored -> {
+			if (orderId.startsWith("error-")) {
+				return null;
+			}
+			boolean declined = orderId.startsWith("decline-");
+			FakePgApproval result = new FakePgApproval(orderId, request.amount(),
+					declined ? "DECLINED" : "APPROVED", declined ? "LIMIT_EXCEEDED" : null);
+			executedApprovalCounts.computeIfAbsent(orderId, id -> new AtomicInteger()).incrementAndGet();
+			approvals.put(orderId, result);
+			newlyExecuted.set(true);
+			log.info("FakePG stored orderId={} amount={} status={}", orderId, request.amount(), result.status());
+			return result;
+		});
 
-		if (orderId.startsWith("error-")) {
-			log.info("FakePG internal error simulated orderId={}", orderId);
+		if (approval == null) {
 			writeJson(exchange, 500, Map.of("orderId", orderId, "status", "ERROR", "reason", "PG_INTERNAL_ERROR"));
 			return;
 		}
+		if (!approval.orderId().equals(orderId) || approval.amount() != request.amount()) {
+			writeJson(exchange, 409, Map.of("code", "IDEMPOTENCY_CONFLICT",
+					"message", "같은 멱등성 키로 다른 주문이나 금액을 요청할 수 없습니다."));
+			return;
+		}
+		if ("DECLINED".equals(approval.status())) {
+			writeJson(exchange, 422, approval);
+			return;
+		}
 
-		FakePgApproval approved = new FakePgApproval(orderId, request.amount(), "APPROVED", null);
-		approvals.put(orderId, approved);
-		log.info("FakePG approved & stored orderId={} amount={}", orderId, request.amount());
-
-		if (orderId.startsWith("delay-") && !delayedApprovalWait.isZero() && !delayedApprovalWait.isNegative()) {
+		if (newlyExecuted.get() && orderId.startsWith("delay-") && delayedApprovalWait.toMillis() > 0) {
 			log.info("FakePG delaying response orderId={} delayMs={}", orderId, delayedApprovalWait.toMillis());
 			try {
 				Thread.sleep(delayedApprovalWait.toMillis());
@@ -138,7 +167,7 @@ public class FakePgServer implements AutoCloseable {
 		}
 
 		try {
-			writeJson(exchange, 200, approved);
+			writeJson(exchange, 200, approval);
 			log.info("FakePG response sent orderId={} status=APPROVED", orderId);
 		}
 		catch (IOException e) {
@@ -148,6 +177,7 @@ public class FakePgServer implements AutoCloseable {
 	}
 
 	private void handleLookup(HttpExchange exchange, String orderId) throws IOException {
+		lookupCallCounts.computeIfAbsent(orderId, id -> new AtomicInteger()).incrementAndGet();
 		FakePgApproval record = approvals.get(orderId);
 		if (record == null) {
 			log.info("FakePG lookup orderId={} status=NOT_FOUND", orderId);

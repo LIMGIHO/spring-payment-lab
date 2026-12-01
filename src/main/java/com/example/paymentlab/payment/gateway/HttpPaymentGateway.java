@@ -4,13 +4,13 @@ import java.net.ConnectException;
 import java.net.SocketTimeoutException;
 import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpTimeoutException;
+import java.util.Optional;
 import java.util.concurrent.TimeoutException;
 
 import com.example.paymentlab.payment.api.PaymentRequest;
 import com.example.paymentlab.payment.domain.PaymentStatus;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
@@ -25,71 +25,71 @@ public class HttpPaymentGateway implements PaymentGateway {
 	}
 
 	@Override
-	public PaymentStatus approve(PaymentRequest request) {
+	public PaymentStatus approve(PaymentRequest request, String idempotencyKey) {
 		try {
-			PgApprovalResponse response = restClient.post()
+			PaymentStatus status = readStatus(request.orderId(), restClient.post()
 					.uri("/pg/approvals")
+					.header("Idempotency-Key", idempotencyKey)
 					.contentType(MediaType.APPLICATION_JSON)
 					.body(request)
 					.retrieve()
-					.body(PgApprovalResponse.class);
-
-			if (response == null || response.status() == null) {
-				throw new PaymentGatewayException(
-						request.orderId(),
-						PaymentGatewayErrorCode.PG_COMMUNICATION_ERROR,
-						"PG 승인 응답 본문이 비어 있어 결과를 확인할 수 없습니다.",
-						null
-				);
+					.body(PgApprovalResponse.class));
+			if (status == PaymentStatus.DECLINED) {
+				throw declined(request.orderId(), null);
 			}
-			if ("APPROVED".equals(response.status())) {
-				return PaymentStatus.APPROVED;
-			}
-			if ("DECLINED".equals(response.status())) {
-				throw new PaymentGatewayException(
-						request.orderId(),
-						PaymentGatewayErrorCode.PG_DECLINED,
-						"결제사가 승인을 거절했습니다.",
-						null
-				);
-			}
-			throw new PaymentGatewayException(
-					request.orderId(),
-					PaymentGatewayErrorCode.PG_COMMUNICATION_ERROR,
-					"예상하지 못한 PG 응답 상태입니다: " + response.status(),
-					null
-			);
-		}
-		catch (PaymentGatewayException e) {
-			throw e;
-		}
-		catch (HttpClientErrorException e) {
-			if (e.getStatusCode().value() == 422) {
-				throw new PaymentGatewayException(
-						request.orderId(),
-						PaymentGatewayErrorCode.PG_DECLINED,
-						"결제사가 승인을 거절했습니다.",
-						e
-				);
-			}
-			throw new PaymentGatewayException(
-					request.orderId(),
-					PaymentGatewayErrorCode.PG_COMMUNICATION_ERROR,
-					"PG 응답 오류(HTTP " + e.getStatusCode().value() + ")로 승인 여부를 확인할 수 없습니다.",
-					e
-			);
-		}
-		catch (RestClientResponseException e) {
-			throw new PaymentGatewayException(
-					request.orderId(),
-					PaymentGatewayErrorCode.PG_COMMUNICATION_ERROR,
-					"PG 서버 오류(HTTP " + e.getStatusCode().value() + ")로 승인 여부를 확인할 수 없습니다.",
-					e
-			);
+			return status;
 		}
 		catch (RestClientException e) {
-			throw classifyClientException(request.orderId(), e);
+			throw mapException(request.orderId(), e, true);
 		}
+	}
+
+	@Override
+	public Optional<PaymentStatus> lookup(String orderId) {
+		try {
+			return Optional.of(readStatus(orderId, restClient.get()
+					.uri("/pg/approvals/{orderId}", orderId)
+					.retrieve()
+					.body(PgApprovalResponse.class)));
+		}
+		catch (RestClientResponseException e) {
+			if (e.getStatusCode().value() == 404) {
+				return Optional.empty();
+			}
+			throw mapException(orderId, e, false);
+		}
+		catch (RestClientException e) {
+			throw mapException(orderId, e, false);
+		}
+	}
+
+	private static PaymentStatus readStatus(String orderId, PgApprovalResponse response) {
+		String status = response == null ? null : response.status();
+		if ("APPROVED".equals(status)) {
+			return PaymentStatus.APPROVED;
+		}
+		if ("DECLINED".equals(status)) {
+			return PaymentStatus.DECLINED;
+		}
+		throw new PaymentGatewayException(orderId, PaymentGatewayErrorCode.PG_COMMUNICATION_ERROR,
+				"예상하지 못한 PG 응답 상태입니다: " + status, null);
+	}
+
+	private static PaymentGatewayException mapException(String orderId, RestClientException e, boolean approving) {
+		if (e instanceof RestClientResponseException responseError) {
+			int status = responseError.getStatusCode().value();
+			if (approving && status == 422) {
+				return declined(orderId, e);
+			}
+			return new PaymentGatewayException(orderId, PaymentGatewayErrorCode.PG_COMMUNICATION_ERROR,
+					"PG 응답 오류(HTTP " + status + ")로 승인 여부를 확인할 수 없습니다.", e);
+		}
+		return classifyClientException(orderId, e);
+	}
+
+	private static PaymentGatewayException declined(String orderId, Throwable cause) {
+		return new PaymentGatewayException(orderId, PaymentGatewayErrorCode.PG_DECLINED,
+				"결제사가 승인을 거절했습니다.", cause);
 	}
 
 	private static PaymentGatewayException classifyClientException(String orderId, RestClientException e) {
