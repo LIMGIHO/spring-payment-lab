@@ -137,7 +137,7 @@ public class FakePgServer implements AutoCloseable {
 			executedApprovalCounts.computeIfAbsent(orderId, id -> new AtomicInteger()).incrementAndGet();
 			approvals.put(orderId, result);
 			newlyExecuted.set(true);
-			log.info("FakePG stored orderId={} amount={} status={}", orderId, request.amount(), result.status());
+			log.debug("FakePG stored orderId={} amount={} status={}", orderId, request.amount(), result.status());
 			return result;
 		});
 
@@ -156,7 +156,7 @@ public class FakePgServer implements AutoCloseable {
 		}
 
 		if (newlyExecuted.get() && orderId.startsWith("delay-") && delayedApprovalWait.toMillis() > 0) {
-			log.info("FakePG delaying response orderId={} delayMs={}", orderId, delayedApprovalWait.toMillis());
+			log.debug("FakePG delaying response orderId={} delayMs={}", orderId, delayedApprovalWait.toMillis());
 			try {
 				Thread.sleep(delayedApprovalWait.toMillis());
 			}
@@ -168,7 +168,7 @@ public class FakePgServer implements AutoCloseable {
 
 		try {
 			writeJson(exchange, 200, approval);
-			log.info("FakePG response sent orderId={} status=APPROVED", orderId);
+			log.debug("FakePG response sent orderId={} status=APPROVED", orderId);
 		}
 		catch (IOException e) {
 			log.warn("FakePG response send failed (client likely timed out) orderId={} cause={}",
@@ -180,11 +180,11 @@ public class FakePgServer implements AutoCloseable {
 		lookupCallCounts.computeIfAbsent(orderId, id -> new AtomicInteger()).incrementAndGet();
 		FakePgApproval record = approvals.get(orderId);
 		if (record == null) {
-			log.info("FakePG lookup orderId={} status=NOT_FOUND", orderId);
+			log.debug("FakePG lookup orderId={} status=NOT_FOUND", orderId);
 			writeJson(exchange, 404, Map.of("orderId", orderId, "status", "NOT_FOUND"));
 			return;
 		}
-		log.info("FakePG lookup orderId={} status={}", orderId, record.status());
+		log.debug("FakePG lookup orderId={} status={}", orderId, record.status());
 		writeJson(exchange, 200, record);
 	}
 

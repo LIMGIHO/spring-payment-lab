@@ -42,3 +42,14 @@ tasks.register('runFakePg', JavaExec) {
 	classpath = sourceSets.main.runtimeClasspath
 	mainClass = 'com.example.paymentlab.fakepg.FakePgMain'
 }
+
+tasks.register('runBench', JavaExec) {
+	group = 'application'
+	description = 'Run the payment benchmark against a running bench profile'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'com.example.paymentlab.bench.BenchRunner'
+	standardInput = System.in
+	standardOutput = System.out
+	errorOutput = System.err
+	systemProperties System.properties.findAll { key, value -> key.toString().startsWith('bench.') }
+}

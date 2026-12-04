@@ -41,6 +41,29 @@ curl -i http://127.0.0.1:8080/payments/order-001
 
 `decline-` 주문은 거절됩니다. `delay-` 주문은 가상 PG가 승인 결과를 저장한 뒤 기본 2초 동안 응답을 지연합니다. 기본 읽기 타임아웃은 1초이므로 `GET /payments/{orderId}`에서 `UNKNOWN`을 거쳐 `APPROVED`로 복구되는 흐름을 확인할 수 있습니다. 기본 릴레이 설정은 `application.properties`에 있습니다.
 
+## 7편 동시 부하 벤치마크
+
+세 터미널에서 아래 명령을 차례로 실행합니다. 가상 PG의 기본 지연은 2초입니다.
+
+```bash
+# 터미널 1
+./gradlew runFakePg
+
+# 터미널 2
+./gradlew bootRun --args='--spring.profiles.active=bench'
+
+# 터미널 3
+./gradlew runBench --console=plain --args='--mode=all --ansi'
+```
+
+`bench` 프로파일에서는 Tomcat 최대 스레드가 16개, HikariCP 최대 커넥션이 4개입니다. `tx-inside`는 PG 응답을 기다리는 동안 DB 커넥션을 점유하고, `tx-outside`는 PG 호출 전후에만 DB 트랜잭션을 사용합니다. `outbox`는 6편의 `POST /payments`로 접수하고 릴레이가 승인합니다. 비교표에서 `outbox`의 성공과 API 지연은 접수 응답 기준이며, 승인 처리 현황은 아웃박스 카운터로 확인합니다.
+
+기본값은 모드별 초당 8건, 측정 15초, 워밍업 2초, 아웃박스 드레인 최대 10초입니다. `--mode=tx-inside|tx-outside|outbox|all`, `--rps=8`, `--duration=15`, `--warmup=2`, `--drain=10`으로 조정할 수 있습니다. `--base-url=http://127.0.0.1:8080`과 `--metrics-url=http://127.0.0.1:8082/bench/metrics`로 접속 주소를 지정합니다. 값이 있는 옵션은 `-Dbench.rps=8` 같은 Gradle 시스템 프로퍼티로도 전달할 수 있습니다.
+
+`--ansi`는 250ms마다 같은 화면을 갱신합니다. 리디렉션이나 CI에서는 `--plain`으로 일반 텍스트를 출력하세요. Java 콘솔이 없으면 기본적으로 일반 텍스트가 출력됩니다. 부하 중 500ms마다 `GET /payments/probe-order`를 보내 조회 지연과 실패를 측정합니다. 백분위수는 성공 응답 기준이고, RPS는 측정 구간에 실제로 전송한 요청 수 기준입니다. 워밍업 요청은 API 통계에서 제외되며 워밍업에서 접수된 아웃박스 작업은 같은 모드의 대기열 수치에 포함됩니다. `all` 모드에서는 타임아웃된 요청이 서버에 남아 있을 수 있어 Tomcat이 유휴 상태가 된 뒤 다음 모드를 시작합니다.
+
+메트릭은 Tomcat과 별도의 루프백 포트에서 읽습니다. 아웃박스 카운터는 DB에 여유가 있을 때 비동기로 갱신되며, 첫 샘플을 기다리거나 풀 포화로 샘플을 읽을 수 없을 때는 `-`로 표시합니다. 러너는 `probe-order`를 한 번 준비하고 실행마다 고유한 주문 ID를 생성합니다. 반복 실행으로 남은 아웃박스 작업이 다음 측정과 겹칠 수 있으므로 조건을 맞추려면 아웃박스가 비워진 뒤 실행하세요.
+
 ## 테스트
 
 Testcontainers가 PostgreSQL(`postgres:16-alpine`)을 기동합니다.
