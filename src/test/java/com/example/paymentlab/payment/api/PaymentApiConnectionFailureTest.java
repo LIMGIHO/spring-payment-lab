@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.time.Duration;
+import java.time.LocalDate;
 
 import com.example.paymentlab.ClockTestConfig;
 import com.example.paymentlab.ClockTestConfig.MutableClock;
@@ -54,6 +55,23 @@ class PaymentApiConnectionFailureTest {
 	@Autowired PaymentRelay relay;
 	@Autowired MutableClock clock;
 	@Autowired JdbcClient jdbc;
+
+	@Test
+	void rollsBackSettlementWhenPgIsUnreachable() throws Exception {
+		jdbc.sql("""
+				INSERT INTO payments (order_id, amount, idempotency_key, status, created_at, updated_at)
+				VALUES ('settlement-conn-001', 500, 'settlement-conn-001', 'APPROVED',
+				        TIMESTAMPTZ '2026-01-10 00:00:00+09', TIMESTAMPTZ '2026-01-10 00:00:00+09')
+				""").update();
+
+		mockMvc.perform(post("/settlements/2026-01-10"))
+				.andExpect(status().isBadGateway());
+
+		assertThat(jdbc.sql("SELECT settlement_date FROM settlement_batches WHERE settlement_date = DATE '2026-01-10'")
+				.query(LocalDate.class).list()).isEmpty();
+		assertThat(jdbc.sql("SELECT order_id FROM settlement_items WHERE order_id = 'settlement-conn-001'")
+				.query(String.class).list()).isEmpty();
+	}
 
 	@Test
 	void retriesClosedPortAndFailsOnlyAtLimit() throws Exception {

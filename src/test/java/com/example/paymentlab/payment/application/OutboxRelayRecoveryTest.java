@@ -87,7 +87,9 @@ class OutboxRelayRecoveryTest {
 
 	@BeforeEach
 	void clearDatabase() {
-		jdbc.sql("TRUNCATE pg_history, outbox, payments").update();
+		jdbc.sql("""
+				TRUNCATE reconciliation_discrepancies, settlement_items, settlement_batches, pg_history, outbox, payments
+				""").update();
 	}
 
 	@Test

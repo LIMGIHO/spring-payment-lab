@@ -4,7 +4,12 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
+import java.util.Comparator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -12,6 +17,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.example.paymentlab.settlement.PgSettlementEntry;
+import com.example.paymentlab.settlement.SettlementDay;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.slf4j.Logger;
@@ -28,23 +35,31 @@ public class FakePgServer implements AutoCloseable {
 
 	private static final Logger log = LoggerFactory.getLogger(FakePgServer.class);
 	private static final String APPROVALS_PATH = "/pg/approvals";
+	private static final String SETTLEMENTS_PATH = "/pg/settlements";
 
 	private final ObjectMapper objectMapper = new ObjectMapper();
-	private final Map<String, FakePgApproval> approvals = new ConcurrentHashMap<>();
+	private final Map<String, RecordedApproval> approvals = new ConcurrentHashMap<>();
 	private final Map<String, FakePgApproval> approvalsByKey = new ConcurrentHashMap<>();
 	private final Map<String, AtomicInteger> executedApprovalCounts = new ConcurrentHashMap<>();
 	private final Map<String, AtomicInteger> lookupCallCounts = new ConcurrentHashMap<>();
 	private final ConcurrentHashMap<String, AtomicInteger> approvalCallCounts = new ConcurrentHashMap<>();
 	private final Duration delayedApprovalWait;
+	private final Clock clock;
 	private final HttpServer server;
 	private final ExecutorService executor;
 
 	public FakePgServer(int port, Duration delayedApprovalWait) throws IOException {
+		this(port, delayedApprovalWait, Clock.systemUTC());
+	}
+
+	public FakePgServer(int port, Duration delayedApprovalWait, Clock clock) throws IOException {
 		this.delayedApprovalWait = delayedApprovalWait;
+		this.clock = clock;
 		this.server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
 		this.executor = Executors.newCachedThreadPool();
 		this.server.setExecutor(this.executor);
 		this.server.createContext(APPROVALS_PATH, this::handleApprovals);
+		this.server.createContext(SETTLEMENTS_PATH, this::handleSettlements);
 	}
 
 	public void start() {
@@ -62,7 +77,8 @@ public class FakePgServer implements AutoCloseable {
 	}
 
 	public FakePgApproval findApproval(String orderId) {
-		return approvals.get(orderId);
+		RecordedApproval record = approvals.get(orderId);
+		return record == null ? null : record.approval();
 	}
 
 	public int getApprovalCallCount(String orderId) {
@@ -135,7 +151,7 @@ public class FakePgServer implements AutoCloseable {
 			FakePgApproval result = new FakePgApproval(orderId, request.amount(),
 					declined ? "DECLINED" : "APPROVED", declined ? "LIMIT_EXCEEDED" : null);
 			executedApprovalCounts.computeIfAbsent(orderId, id -> new AtomicInteger()).incrementAndGet();
-			approvals.put(orderId, result);
+			approvals.put(orderId, new RecordedApproval(result, clock.instant()));
 			newlyExecuted.set(true);
 			log.debug("FakePG stored orderId={} amount={} status={}", orderId, request.amount(), result.status());
 			return result;
@@ -178,7 +194,7 @@ public class FakePgServer implements AutoCloseable {
 
 	private void handleLookup(HttpExchange exchange, String orderId) throws IOException {
 		lookupCallCounts.computeIfAbsent(orderId, id -> new AtomicInteger()).incrementAndGet();
-		FakePgApproval record = approvals.get(orderId);
+		FakePgApproval record = findApproval(orderId);
 		if (record == null) {
 			log.debug("FakePG lookup orderId={} status=NOT_FOUND", orderId);
 			writeJson(exchange, 404, Map.of("orderId", orderId, "status", "NOT_FOUND"));
@@ -186,6 +202,37 @@ public class FakePgServer implements AutoCloseable {
 		}
 		log.debug("FakePG lookup orderId={} status={}", orderId, record.status());
 		writeJson(exchange, 200, record);
+	}
+
+	private void handleSettlements(HttpExchange exchange) throws IOException {
+		try {
+			if (!"GET".equals(exchange.getRequestMethod())
+					|| !SETTLEMENTS_PATH.equals(exchange.getRequestURI().getRawPath())) {
+				writeJson(exchange, 404, Map.of("code", "NOT_FOUND"));
+				return;
+			}
+			String query = exchange.getRequestURI().getQuery();
+			if (query == null || !query.matches("date=[0-9]{4}-[0-9]{2}-[0-9]{2}")) {
+				writeJson(exchange, 400, Map.of("code", "INVALID_DATE"));
+				return;
+			}
+			SettlementDay day = new SettlementDay(LocalDate.parse(query.substring("date=".length())));
+			Instant start = day.start().toInstant();
+			Instant end = day.end().toInstant();
+			var entries = approvals.values().stream()
+					.filter(record -> "APPROVED".equals(record.approval().status())
+							&& !record.recordedAt().isBefore(start) && record.recordedAt().isBefore(end))
+					.map(record -> new PgSettlementEntry(record.approval().orderId(), record.approval().amount()))
+					.sorted(Comparator.comparing(PgSettlementEntry::orderId))
+					.toList();
+			writeJson(exchange, 200, entries);
+		}
+		catch (DateTimeParseException e) {
+			writeJson(exchange, 400, Map.of("code", "INVALID_DATE"));
+		}
+		finally {
+			exchange.close();
+		}
 	}
 
 	private void writeJson(HttpExchange exchange, int statusCode, Object body) throws IOException {
@@ -215,5 +262,8 @@ public class FakePgServer implements AutoCloseable {
 	}
 
 	public record FakePgApproval(String orderId, long amount, String status, String reason) {
+	}
+
+	private record RecordedApproval(FakePgApproval approval, Instant recordedAt) {
 	}
 }

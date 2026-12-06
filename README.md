@@ -64,6 +64,22 @@ curl -i http://127.0.0.1:8080/payments/order-001
 
 메트릭은 Tomcat과 별도의 루프백 포트에서 읽습니다. 아웃박스 카운터는 DB에 여유가 있을 때 비동기로 갱신되며, 첫 샘플을 기다리거나 풀 포화로 샘플을 읽을 수 없을 때는 `-`로 표시합니다. 러너는 `probe-order`를 한 번 준비하고 실행마다 고유한 주문 ID를 생성합니다. 반복 실행으로 남은 아웃박스 작업이 다음 측정과 겹칠 수 있으므로 조건을 맞추려면 아웃박스가 비워진 뒤 실행하세요.
 
+## 8편 정산과 PG 대사
+
+가상 PG와 결제 API를 실행하고 결제가 `APPROVED`로 확정되면, 한국 시간 기준으로 확정된 날짜를 지정해 정산합니다.
+
+```bash
+date_kst=$(TZ=Asia/Seoul date +%F)
+curl -fsS "http://127.0.0.1:8081/pg/settlements?date=$date_kst"
+curl -fsS -X POST "http://127.0.0.1:8080/settlements/$date_kst"
+```
+
+정산 API는 승인 건수, 승인액, 수수료, 순정산액과 PG 대사 결과를 반환합니다. 같은 날짜로 다시 호출해도 기존 결제 명세는 중복 반영되지 않습니다.
+
+```bash
+./gradlew test --tests '*SettlementApiTest' --tests '*PaymentApiConnectionFailureTest'
+```
+
 ## 테스트
 
 Testcontainers가 PostgreSQL(`postgres:16-alpine`)을 기동합니다.
